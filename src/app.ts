@@ -1,4 +1,5 @@
 import compression from "compression";
+import { randomUUID } from "node:crypto";
 import cors from "cors";
 import express from "express";
 import rateLimit from "express-rate-limit";
@@ -12,7 +13,7 @@ import { auth } from "./auth/auth";
 import { toNodeHandler } from "better-auth/node";
 import { requireAuth, type AuthenticatedRequest } from "./middlewares/requireAuth";
 import { requireRole } from "./middlewares/requireRole";
-import { and, asc, desc, eq, gt, gte, ilike, lt, lte, or, sql as drizzleSql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, ilike, inArray, lt, lte, or, sql as drizzleSql } from "drizzle-orm";
 import { addresses, auditLogs, banners, blogPosts, brands, cartItems, carts, categories, collections, contactMessages, coupons, newsletterSubscribers, orderInternalNotes, orderItems, orderStatusHistory, orders, payments, productAttributes, productCollections, productImages, productVariants, products, reviewReports, reviews, siteSettings, users, wishlists } from "./db/schema";
 import { sendOrderConfirmation } from "./services/email/emailService";
 import { v2 as cloudinary } from "cloudinary";
@@ -20,6 +21,51 @@ import { z } from "zod";
 import { env } from "./config/env";
 
 export const app = express();
+
+async function revalidateStorefront(paths: string[]) {
+  const secret = process.env.REVALIDATE_SECRET;
+  if (!secret) throw new Error("REVALIDATE_SECRET is required to revalidate storefront pages");
+  const clientUrl = process.env.CLIENT_URL ?? "http://localhost:3000";
+  for (const path of new Set(paths)) {
+    const url = new URL("/api/revalidate", clientUrl);
+    url.searchParams.set("secret", secret);
+    url.searchParams.set("path", path);
+    if (path.includes("[") && path.includes("]")) url.searchParams.set("type", "page");
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`Storefront revalidation failed for ${path}: ${response.status}`);
+  }
+}
+
+const catalogPaths = ["/", "/shop", "/search", "/offers", "/product/[slug]", "/collection/[slug]", "/category/[slug]", "/brand/[slug]"];
+
+function getActiveSalePrice(salePrice: string | null, saleStartsAt: Date | null, saleEndsAt: Date | null, now = new Date()) {
+  if (!salePrice || (saleStartsAt && saleStartsAt > now) || (saleEndsAt && saleEndsAt < now)) return null;
+  return salePrice;
+}
+
+async function toStorefrontProducts(rows: (typeof products.$inferSelect)[]) {
+  if (!db || rows.length === 0) return [];
+  const productIds = rows.map((row) => row.id);
+  const [variants, images] = await Promise.all([
+    db.select().from(productVariants).where(inArray(productVariants.productId, productIds)).orderBy(desc(productVariants.isDefault), asc(productVariants.sku)),
+    db.select().from(productImages).where(inArray(productImages.productId, productIds)).orderBy(asc(productImages.sortOrder)),
+  ]);
+  const variantsByProduct = new Map<string, typeof variants>();
+  const imagesByProduct = new Map<string, typeof images>();
+  for (const variant of variants) variantsByProduct.set(variant.productId, [...(variantsByProduct.get(variant.productId) ?? []), variant]);
+  for (const image of images) imagesByProduct.set(image.productId, [...(imagesByProduct.get(image.productId) ?? []), image]);
+  return rows.map((row) => {
+    const product = { ...row };
+    Reflect.deleteProperty(product, "costPrice");
+    return {
+      ...product,
+      salePrice: getActiveSalePrice(product.salePrice, product.saleStartsAt, product.saleEndsAt),
+      variants: variantsByProduct.get(product.id) ?? [],
+      images: imagesByProduct.get(product.id) ?? [],
+      image: imagesByProduct.get(product.id)?.[0] ?? null,
+    };
+  });
+}
 
 app.set("trust proxy", 1);
 app.use(helmet());
@@ -201,7 +247,7 @@ app.get("/api/v1/products", async (request, response, next) => {
     const [{ count }] = await db.select({ count: drizzleSql<number>`count(*)::int` }).from(products).where(and(...conditions));
     response.json({
       success: true,
-      data,
+      data: await toStorefrontProducts(data),
       meta: { page, limit, total: count, totalPages: Math.ceil(count / limit) },
     });
   } catch (error) {
@@ -224,7 +270,17 @@ app.get("/api/v1/cart", requireAuth, async (request: AuthenticatedRequest, respo
       sku: productVariants.sku,
       name: products.name,
       slug: products.slug,
-      price: products.salePrice,
+      price: drizzleSql<string>`coalesce(
+        ${productVariants.priceOverride},
+        CASE
+          WHEN ${products.salePrice} IS NOT NULL
+            AND (${products.saleStartsAt} IS NULL OR ${products.saleStartsAt} <= now())
+            AND (${products.saleEndsAt} IS NULL OR ${products.saleEndsAt} >= now())
+          THEN ${products.salePrice}
+          ELSE NULL
+        END,
+        ${products.basePrice}
+      )`,
       basePrice: products.basePrice,
     }).from(cartItems)
       .innerJoin(productVariants, eq(cartItems.variantId, productVariants.id))
@@ -245,10 +301,21 @@ app.post("/api/v1/cart/items", requireAuth, async (request: AuthenticatedRequest
     const userId = request.authSession!.user.id;
     let [cart] = await db.select().from(carts).where(eq(carts.userId, userId)).limit(1);
     if (!cart) [cart] = await db.insert(carts).values({ userId }).returning();
-    const [variant] = await db.select().from(productVariants).where(eq(productVariants.id, parsed.data.variantId)).limit(1);
-    if (!variant) return response.status(404).json({ success: false, message: "Variant not found" });
+    const [variant] = await db.select({
+      variant: productVariants,
+      status: products.status,
+      allowBackorder: products.allowBackorder,
+    }).from(productVariants)
+      .innerJoin(products, eq(productVariants.productId, products.id))
+      .where(eq(productVariants.id, parsed.data.variantId))
+      .limit(1);
+    if (!variant || variant.status !== "active") return response.status(404).json({ success: false, message: "Product variant not found" });
+    if (variant.variant.stock < parsed.data.quantity && !variant.allowBackorder) return response.status(409).json({ success: false, message: "Insufficient stock" });
     const [existing] = await db.select().from(cartItems).where(and(eq(cartItems.cartId, cart.id), eq(cartItems.variantId, parsed.data.variantId))).limit(1);
-    const quantity = Math.min(variant.stock, existing ? existing.quantity + parsed.data.quantity : parsed.data.quantity);
+    const quantity = variant.allowBackorder
+      ? (existing ? existing.quantity + parsed.data.quantity : parsed.data.quantity)
+      : Math.min(variant.variant.stock, existing ? existing.quantity + parsed.data.quantity : parsed.data.quantity);
+    if (quantity < 1) return response.status(409).json({ success: false, message: "Insufficient stock" });
     if (existing) await db.update(cartItems).set({ quantity, updatedAt: new Date() }).where(eq(cartItems.id, existing.id));
     else await db.insert(cartItems).values({ cartId: cart.id, variantId: parsed.data.variantId, quantity });
     response.status(201).json({ success: true, message: "Item added" });
@@ -259,17 +326,31 @@ app.post("/api/v1/cart/merge", requireAuth, async (request: AuthenticatedRequest
   if (!db) return next(new Error("DATABASE_URL is not configured"));
   const userId = request.authSession?.user.id;
   if (!userId) return response.status(401).json({ success: false, message: "Authentication required" });
+  const parsed = z.object({
+    items: z.array(z.object({ variantId: z.string().uuid(), quantity: z.number().int().positive().max(99) })).max(100),
+  }).safeParse(request.body);
+  if (!parsed.success) return response.status(400).json({ success: false, message: "Invalid guest cart", errors: parsed.error.flatten() });
   try {
     let [cart] = await db.select().from(carts).where(eq(carts.userId, userId)).limit(1);
     if (!cart) [cart] = await db.insert(carts).values({ userId }).returning();
-    const guestItems = Array.isArray(request.body?.items) ? request.body.items as Array<{ variantId: string; quantity: number }> : [];
+    const guestItems = parsed.data.items;
     for (const guestItem of guestItems) {
-      const [variant] = await db.select().from(productVariants).where(eq(productVariants.id, guestItem.variantId)).limit(1);
-      if (!variant) continue;
-      const [existing] = await db.select().from(cartItems).where(and(eq(cartItems.cartId, cart.id), eq(cartItems.variantId, variant.id))).limit(1);
-      const quantity = Math.min(variant.stock, existing ? existing.quantity + guestItem.quantity : guestItem.quantity);
+      const [variant] = await db.select({
+        variant: productVariants,
+        status: products.status,
+        allowBackorder: products.allowBackorder,
+      }).from(productVariants)
+        .innerJoin(products, eq(productVariants.productId, products.id))
+        .where(eq(productVariants.id, guestItem.variantId))
+        .limit(1);
+      if (!variant || variant.status !== "active") continue;
+      const [existing] = await db.select().from(cartItems).where(and(eq(cartItems.cartId, cart.id), eq(cartItems.variantId, variant.variant.id))).limit(1);
+      const quantity = variant.allowBackorder
+        ? existing ? existing.quantity + guestItem.quantity : guestItem.quantity
+        : Math.min(variant.variant.stock, existing ? existing.quantity + guestItem.quantity : guestItem.quantity);
+      if (quantity < 1) continue;
       if (existing) await db.update(cartItems).set({ quantity }).where(eq(cartItems.id, existing.id));
-      else await db.insert(cartItems).values({ cartId: cart.id, variantId: variant.id, quantity });
+      else await db.insert(cartItems).values({ cartId: cart.id, variantId: variant.variant.id, quantity });
     }
     response.json({ success: true, message: "Guest cart merged", data: { merged: guestItems.length } });
   } catch (error) {
@@ -291,13 +372,28 @@ app.put("/api/v1/cart/items/:variantId", requireAuth, async (request: Authentica
   if (!db) return next(new Error("DATABASE_URL is not configured"));
   const userId = request.authSession?.user.id;
   if (!userId) return response.status(401).json({ success: false, message: "Authentication required" });
+  const parsed = z.object({ quantity: z.number().int().min(0).max(99) }).safeParse(request.body);
+  if (!parsed.success) return response.status(400).json({ success: false, message: "Invalid cart quantity", errors: parsed.error.flatten() });
   try {
     const [cart] = await db.select().from(carts).where(eq(carts.userId, userId)).limit(1);
     if (!cart) return response.status(404).json({ success: false, message: "Cart not found" });
-    const quantity = Math.max(0, Number(request.body?.quantity) || 0);
+    const quantity = parsed.data.quantity;
     const variantId = String(request.params.variantId);
     if (quantity === 0) await db.delete(cartItems).where(and(eq(cartItems.cartId, cart.id), eq(cartItems.variantId, variantId)));
-    else await db.update(cartItems).set({ quantity }).where(and(eq(cartItems.cartId, cart.id), eq(cartItems.variantId, variantId)));
+    else {
+      const [variant] = await db.select({
+        id: productVariants.id,
+        stock: productVariants.stock,
+        status: products.status,
+        allowBackorder: products.allowBackorder,
+      }).from(productVariants).innerJoin(products, eq(productVariants.productId, products.id))
+        .where(eq(productVariants.id, variantId)).limit(1);
+      if (!variant || variant.status !== "active") return response.status(404).json({ success: false, message: "Product variant not found" });
+      if (quantity > variant.stock && !variant.allowBackorder) return response.status(409).json({ success: false, message: "Insufficient stock" });
+      const [updated] = await db.update(cartItems).set({ quantity, updatedAt: new Date() })
+        .where(and(eq(cartItems.cartId, cart.id), eq(cartItems.variantId, variantId))).returning({ id: cartItems.id });
+      if (!updated) return response.status(404).json({ success: false, message: "Cart item not found" });
+    }
     response.json({ success: true, message: "Cart updated" });
   } catch (error) {
     next(error);
@@ -313,7 +409,7 @@ app.get("/api/v1/search", async (request, response, next) => {
       .where(and(eq(products.status, "active"), or(ilike(products.name, `%${query}%`), ilike(products.shortDescription, `%${query}%`))!))
       .orderBy(desc(products.isFeatured), asc(products.name))
       .limit(8);
-    response.json({ success: true, data });
+    response.json({ success: true, data: await toStorefrontProducts(data) });
   } catch (error) {
     next(error);
   }
@@ -324,11 +420,11 @@ app.get("/api/v1/collections/:slug", async (request, response, next) => {
   try {
     const [collection] = await db.select().from(collections).where(eq(collections.slug, request.params.slug)).limit(1);
     if (!collection) return response.status(404).json({ success: false, message: "Collection not found" });
-    const data = await db.select({ product: products })
+    const rows = await db.select({ product: products })
       .from(productCollections)
       .innerJoin(products, eq(productCollections.productId, products.id))
       .where(and(eq(productCollections.collectionId, collection.id), eq(products.status, "active")));
-    response.json({ success: true, data: { ...collection, products: data.map((row) => row.product) } });
+    response.json({ success: true, data: { ...collection, products: await toStorefrontProducts(rows.map((row) => row.product)) } });
   } catch (error) {
     next(error);
   }
@@ -341,9 +437,12 @@ app.get("/api/v1/products/:slug", async (request, response, next) => {
     if (!product) return response.status(404).json({ success: false, message: "Product not found" });
     const [images, variants] = await Promise.all([
       db.select().from(productImages).where(eq(productImages.productId, product.id)).orderBy(asc(productImages.sortOrder)),
-      db.select().from(productVariants).where(eq(productVariants.productId, product.id)).orderBy(asc(productVariants.sku)),
+      db.select().from(productVariants).where(eq(productVariants.productId, product.id)).orderBy(desc(productVariants.isDefault), asc(productVariants.sku)),
     ]);
-    response.json({ success: true, data: { ...product, images, variants } });
+    const publicProduct = { ...product };
+    Reflect.deleteProperty(publicProduct, "costPrice");
+    publicProduct.salePrice = getActiveSalePrice(product.salePrice, product.saleStartsAt, product.saleEndsAt);
+    response.json({ success: true, data: { ...publicProduct, images, variants } });
   } catch (error) {
     next(error);
   }
@@ -374,7 +473,7 @@ app.post("/api/v1/orders", async (request: AuthenticatedRequest, response, next)
   try {
     const input = parsed.data;
     let subtotal = 0;
-    const resolvedItems: Array<{ variantId: string; productId: string; productName: string; productImage: string | null; variantName: string; price: number; quantity: number }> = [];
+    const resolvedItems: Array<{ variantId: string; productId: string; productName: string; productImage: string | null; variantName: string; price: number; quantity: number; allowBackorder: boolean }> = [];
 
     for (const item of input.items) {
       const [row] = await db.select({
@@ -387,9 +486,12 @@ app.post("/api/v1/orders", async (request: AuthenticatedRequest, response, next)
         productName: products.name,
         basePrice: products.basePrice,
         salePrice: products.salePrice,
+        saleStartsAt: products.saleStartsAt,
+        saleEndsAt: products.saleEndsAt,
+        allowBackorder: products.allowBackorder,
       }).from(productVariants).innerJoin(products, eq(productVariants.productId, products.id)).where(eq(productVariants.id, item.variantId)).limit(1);
-      if (!row || row.stock < item.quantity) return response.status(409).json({ success: false, message: row ? "Insufficient stock" : "Variant not found" });
-      const price = Number(row.priceOverride ?? row.salePrice ?? row.basePrice);
+      if (!row || (row.stock < item.quantity && !row.allowBackorder)) return response.status(409).json({ success: false, message: row ? "Insufficient stock" : "Variant not found" });
+      const price = Number(row.priceOverride ?? getActiveSalePrice(row.salePrice, row.saleStartsAt, row.saleEndsAt) ?? row.basePrice);
       subtotal += price * item.quantity;
       resolvedItems.push({
         variantId: row.variantId,
@@ -399,6 +501,7 @@ app.post("/api/v1/orders", async (request: AuthenticatedRequest, response, next)
         variantName: [row.color, row.size].filter(Boolean).join(" / "),
         price,
         quantity: item.quantity,
+        allowBackorder: row.allowBackorder,
       });
     }
 
@@ -427,8 +530,13 @@ app.post("/api/v1/orders", async (request: AuthenticatedRequest, response, next)
 
     for (const item of resolvedItems) {
       const [updatedVariant] = await db.update(productVariants)
-        .set({ stock: drizzleSql`${productVariants.stock} - ${item.quantity}` })
-        .where(and(eq(productVariants.id, item.variantId), gt(productVariants.stock, item.quantity - 1)))
+        .set({ stock: item.allowBackorder
+          ? drizzleSql`greatest(${productVariants.stock} - ${item.quantity}, 0)`
+          : drizzleSql`${productVariants.stock} - ${item.quantity}` })
+        .where(and(
+          eq(productVariants.id, item.variantId),
+          ...(item.allowBackorder ? [] : [gt(productVariants.stock, item.quantity - 1)]),
+        ))
         .returning({ id: productVariants.id });
       if (!updatedVariant) return response.status(409).json({ success: false, message: "Stock changed during checkout" });
     }
@@ -490,12 +598,45 @@ const collectionSchema = z.object({
   sortOrder: z.number().int().optional(),
 });
 
+app.get("/api/v1/admin/collections", requireAuth, requireRole("admin", "superadmin"), async (_request, response, next) => {
+  if (!db) return next(new Error("DATABASE_URL is not configured"));
+  try {
+    const data = await db.select().from(collections).orderBy(asc(collections.sortOrder), asc(collections.name));
+    response.json({ success: true, data });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/v1/admin/collections/:id", requireAuth, requireRole("admin", "superadmin"), async (request, response, next) => {
+  if (!db) return next(new Error("DATABASE_URL is not configured"));
+  try {
+    const collectionId = String(request.params.id);
+    const [collection] = await db.select().from(collections).where(eq(collections.id, collectionId)).limit(1);
+    if (!collection) return response.status(404).json({ success: false, message: "Collection not found" });
+    const rows = await db.select({ product: products })
+      .from(productCollections)
+      .innerJoin(products, eq(productCollections.productId, products.id))
+      .where(eq(productCollections.collectionId, collectionId))
+      .orderBy(asc(products.name));
+    const attachedProducts = await toStorefrontProducts(rows.map((row) => row.product));
+    const data = attachedProducts.map((product) => ({
+      ...product,
+      stock: product.variants.reduce((total, variant) => total + variant.stock, 0),
+    }));
+    response.json({ success: true, data: { ...collection, products: data } });
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.post("/api/v1/admin/collections", requireAuth, requireRole("admin", "superadmin"), async (request, response, next) => {
   if (!db) return next(new Error("DATABASE_URL is not configured"));
   const parsed = collectionSchema.safeParse(request.body);
   if (!parsed.success) return response.status(400).json({ success: false, message: "Invalid collection", errors: parsed.error.flatten() });
   try {
     const [collection] = await db.insert(collections).values(parsed.data).returning();
+    await revalidateStorefront(catalogPaths);
     response.status(201).json({ success: true, data: collection, message: "Collection created" });
   } catch (error) {
     next(error);
@@ -509,6 +650,7 @@ app.put("/api/v1/admin/collections/:id", requireAuth, requireRole("admin", "supe
   try {
     const [collection] = await db.update(collections).set({ ...parsed.data, updatedAt: new Date() }).where(eq(collections.id, String(request.params.id))).returning();
     if (!collection) return response.status(404).json({ success: false, message: "Collection not found" });
+    await revalidateStorefront(catalogPaths);
     response.json({ success: true, data: collection, message: "Collection updated" });
   } catch (error) {
     next(error);
@@ -519,27 +661,137 @@ app.delete("/api/v1/admin/collections/:id", requireAuth, requireRole("admin", "s
   if (!db) return next(new Error("DATABASE_URL is not configured"));
   try {
     await db.delete(collections).where(eq(collections.id, String(request.params.id)));
+    await revalidateStorefront(catalogPaths);
     response.json({ success: true, message: "Collection deleted" });
   } catch (error) {
     next(error);
   }
 });
 
+app.post("/api/v1/admin/collections/:id/products", requireAuth, requireRole("admin", "superadmin"), async (request, response, next) => {
+  if (!db) return next(new Error("DATABASE_URL is not configured"));
+  const parsed = z.object({ productIds: z.array(z.string().uuid()).min(1).max(100) }).safeParse(request.body);
+  if (!parsed.success) return response.status(400).json({ success: false, message: "Select one or more products", errors: parsed.error.flatten() });
+  try {
+    const collectionId = String(request.params.id);
+    const [collection] = await db.select({ id: collections.id }).from(collections).where(eq(collections.id, collectionId)).limit(1);
+    if (!collection) return response.status(404).json({ success: false, message: "Collection not found" });
+    const productRows = await db.select({ id: products.id }).from(products).where(inArray(products.id, parsed.data.productIds));
+    if (productRows.length !== new Set(parsed.data.productIds).size) {
+      return response.status(404).json({ success: false, message: "One or more products were not found" });
+    }
+    for (const productId of parsed.data.productIds) {
+      await db.insert(productCollections).values({ collectionId, productId }).onConflictDoNothing();
+    }
+    await revalidateStorefront(catalogPaths);
+    response.json({ success: true, message: "Products attached to collection" });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.delete("/api/v1/admin/collections/:id/products/:productId", requireAuth, requireRole("admin", "superadmin"), async (request, response, next) => {
+  if (!db) return next(new Error("DATABASE_URL is not configured"));
+  try {
+    await db.delete(productCollections).where(and(
+      eq(productCollections.collectionId, String(request.params.id)),
+      eq(productCollections.productId, String(request.params.productId)),
+    ));
+    await revalidateStorefront(catalogPaths);
+    response.json({ success: true, message: "Product removed from collection" });
+  } catch (error) {
+    next(error);
+  }
+});
+
+const nullablePriceSchema = z.union([z.coerce.number().positive(), z.null()]).optional();
+const productImageSchema = z.object({
+  id: z.string().uuid().optional(),
+  url: z.string().url(),
+  publicId: z.string().optional(),
+  alt: z.string().max(300).optional(),
+  sortOrder: z.number().int().nonnegative(),
+});
+const productVariantSchema = z.object({
+  id: z.string().uuid().optional(),
+  sku: z.string().trim().min(2).max(120),
+  size: z.string().max(80).optional(),
+  color: z.string().max(80).optional(),
+  storage: z.string().max(80).optional(),
+  priceOverride: nullablePriceSchema,
+  stock: z.number().int().nonnegative(),
+  image: z.string().url().nullable().optional(),
+});
+const productSpecSchema = z.object({ key: z.string().trim().min(1).max(100), value: z.string().trim().min(1).max(1000) });
 const productSchema = z.object({
-  name: z.string().min(2),
+  name: z.string().trim().min(2).max(200),
   slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
-  shortDescription: z.string().optional(),
-  description: z.string().optional(),
-  categoryId: z.string().uuid().optional(),
-  brandId: z.string().uuid().optional(),
+  shortDescription: z.string().max(500).optional(),
+  description: z.string().max(30000).optional(),
+  categoryId: z.string().uuid().nullable().optional(),
+  brandId: z.string().uuid().nullable().optional(),
   basePrice: z.coerce.number().positive(),
-  salePrice: z.coerce.number().positive().optional(),
-  sku: z.string().optional(),
-  status: z.enum(["draft", "active", "archived"]).optional(),
+  salePrice: nullablePriceSchema,
+  saleStartsAt: z.coerce.date().nullable().optional(),
+  saleEndsAt: z.coerce.date().nullable().optional(),
+  costPrice: nullablePriceSchema,
+  sku: z.string().trim().max(120).optional(),
+  barcode: z.string().trim().max(120).optional(),
+  lowStockThreshold: z.number().int().nonnegative().optional(),
+  allowBackorder: z.boolean().optional(),
+  status: z.enum(["draft", "active", "archived"]),
   isFeatured: z.boolean().optional(),
   isNew: z.boolean().optional(),
-  tags: z.array(z.string()).optional(),
-  collectionIds: z.array(z.string().uuid()).optional(),
+  isBestSeller: z.boolean().optional(),
+  weight: nullablePriceSchema,
+  dimensions: z.string().max(200).optional(),
+  freeShipping: z.boolean().optional(),
+  warrantyPolicy: z.string().max(2000).optional(),
+  returnPolicy: z.string().max(2000).optional(),
+  countryOfOrigin: z.string().max(100).optional(),
+  sizeGuide: z.string().max(5000).optional(),
+  videoUrl: z.string().url().nullable().optional(),
+  tags: z.array(z.string().trim().min(1).max(100)).max(50).optional(),
+  metaTitle: z.string().max(200).optional(),
+  metaDescription: z.string().max(500).optional(),
+  ogImage: z.string().url().nullable().optional(),
+  collectionIds: z.array(z.string().uuid()).max(100).optional(),
+  images: z.array(productImageSchema).min(1).max(20),
+  variants: z.array(productVariantSchema).max(100).optional(),
+  specs: z.array(productSpecSchema).max(100).optional(),
+  stockQuantity: z.number().int().nonnegative().optional(),
+});
+
+app.get("/api/v1/admin/products", requireAuth, requireRole("admin", "superadmin"), async (request, response, next) => {
+  if (!db) return next(new Error("DATABASE_URL is not configured"));
+  const search = typeof request.query.search === "string" ? request.query.search.trim() : "";
+  try {
+    const rows = await db.select().from(products)
+      .where(search ? or(ilike(products.name, `%${search}%`), ilike(products.slug, `%${search}%`)) : undefined)
+      .orderBy(asc(products.name))
+      .limit(100);
+    response.json({ success: true, data: await toStorefrontProducts(rows) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/v1/admin/products/:id", requireAuth, requireRole("admin", "superadmin"), async (request, response, next) => {
+  if (!db) return next(new Error("DATABASE_URL is not configured"));
+  try {
+    const productId = String(request.params.id);
+    const [product] = await db.select().from(products).where(eq(products.id, productId)).limit(1);
+    if (!product) return response.status(404).json({ success: false, message: "Product not found" });
+    const [images, variants, specs, links] = await Promise.all([
+      db.select().from(productImages).where(eq(productImages.productId, productId)).orderBy(asc(productImages.sortOrder)),
+      db.select().from(productVariants).where(eq(productVariants.productId, productId)).orderBy(asc(productVariants.isDefault), asc(productVariants.sku)),
+      db.select().from(productAttributes).where(eq(productAttributes.productId, productId)).orderBy(asc(productAttributes.key)),
+      db.select({ collectionId: productCollections.collectionId }).from(productCollections).where(eq(productCollections.productId, productId)),
+    ]);
+    response.json({ success: true, data: { ...product, images, variants, specs, collectionIds: links.map((row) => row.collectionId) } });
+  } catch (error) {
+    next(error);
+  }
 });
 
 app.post("/api/v1/admin/products", requireAuth, requireRole("admin", "superadmin"), async (request, response, next) => {
@@ -547,17 +799,58 @@ app.post("/api/v1/admin/products", requireAuth, requireRole("admin", "superadmin
   const parsed = productSchema.safeParse(request.body);
   if (!parsed.success) return response.status(400).json({ success: false, message: "Invalid product", errors: parsed.error.flatten() });
   try {
-    const { collectionIds, basePrice, salePrice, ...productInput } = parsed.data;
+    const {
+      collectionIds = [],
+      images = [],
+      variants = [],
+      specs = [],
+      stockQuantity = 0,
+      basePrice,
+      salePrice,
+      costPrice,
+      weight,
+      sku,
+      ...productInput
+    } = parsed.data;
+    const productSku = sku || `HAN-${parsed.data.slug.slice(0, 24).toUpperCase()}-${randomUUID().slice(0, 8).toUpperCase()}`;
     const [product] = await db.insert(products).values({
       ...productInput,
+      sku: productSku,
       basePrice: basePrice.toFixed(2),
-      salePrice: salePrice?.toFixed(2) ?? null,
+      salePrice: salePrice == null ? null : salePrice.toFixed(2),
+      costPrice: costPrice == null ? null : costPrice.toFixed(2),
+      weight: weight == null ? null : weight.toFixed(3),
     }).returning();
-    if (collectionIds) {
-      for (const collectionId of collectionIds) {
-        await db.insert(productCollections).values({ productId: product.id, collectionId }).onConflictDoNothing();
-      }
+    if (collectionIds.length) {
+      for (const collectionId of collectionIds) await db.insert(productCollections).values({ productId: product.id, collectionId }).onConflictDoNothing();
     }
+    await db.insert(productImages).values(images.map((image) => {
+      const { id, ...imageValues } = image;
+      void id;
+      return { ...imageValues, productId: product.id };
+    }));
+    if (variants.length) {
+      await db.insert(productVariants).values(variants.map((variant) => {
+        const { id, priceOverride, ...variantValues } = variant;
+        void id;
+        return {
+          ...variantValues,
+          productId: product.id,
+          priceOverride: priceOverride == null ? null : priceOverride.toFixed(2),
+          isDefault: false,
+        };
+      }));
+    } else {
+      await db.insert(productVariants).values({
+        productId: product.id,
+        sku: productSku,
+        priceOverride: null,
+        stock: stockQuantity,
+        isDefault: true,
+      });
+    }
+    if (specs.length) await db.insert(productAttributes).values(specs.map((spec) => ({ ...spec, productId: product.id })));
+    for (const path of catalogPaths) await revalidateStorefront([path]);
     response.status(201).json({ success: true, data: product, message: "Product created" });
   } catch (error) {
     next(error);
@@ -569,18 +862,101 @@ app.put("/api/v1/admin/products/:id", requireAuth, requireRole("admin", "superad
   const parsed = productSchema.partial().safeParse(request.body);
   if (!parsed.success) return response.status(400).json({ success: false, message: "Invalid product", errors: parsed.error.flatten() });
   try {
-    const { collectionIds, basePrice, salePrice, ...productInput } = parsed.data;
+    const productId = String(request.params.id);
+    const [existingProduct] = await db.select().from(products).where(eq(products.id, productId)).limit(1);
+    if (!existingProduct) return response.status(404).json({ success: false, message: "Product not found" });
+    const {
+      collectionIds,
+      images,
+      variants,
+      specs,
+      stockQuantity,
+      basePrice,
+      salePrice,
+      costPrice,
+      weight,
+      ...productInput
+    } = parsed.data;
+    const currentVariants = variants === undefined
+      ? []
+      : await db.select().from(productVariants).where(eq(productVariants.productId, productId));
+    if (variants !== undefined) {
+      const existingIds = new Set(currentVariants.map((variant) => variant.id));
+      if (variants.some((variant) => variant.id && !existingIds.has(variant.id))) {
+        return response.status(400).json({ success: false, message: "Variant does not belong to this product" });
+      }
+    }
+    if (collectionIds !== undefined && collectionIds.length > 0) {
+      const existingCollections = await db.select({ id: collections.id }).from(collections).where(inArray(collections.id, collectionIds));
+      if (existingCollections.length !== new Set(collectionIds).size) {
+        return response.status(400).json({ success: false, message: "One or more collections were not found" });
+      }
+    }
     const [product] = await db.update(products).set({
       ...productInput,
       ...(basePrice !== undefined ? { basePrice: basePrice.toFixed(2) } : {}),
-      ...(salePrice !== undefined ? { salePrice: salePrice.toFixed(2) } : {}),
+      ...(salePrice !== undefined ? { salePrice: salePrice == null ? null : salePrice.toFixed(2) } : {}),
+      ...(costPrice !== undefined ? { costPrice: costPrice == null ? null : costPrice.toFixed(2) } : {}),
+      ...(weight !== undefined ? { weight: weight == null ? null : weight.toFixed(3) } : {}),
       updatedAt: new Date(),
-    }).where(eq(products.id, String(request.params.id))).returning();
-    if (!product) return response.status(404).json({ success: false, message: "Product not found" });
-    if (collectionIds) {
+    }).where(eq(products.id, productId)).returning();
+    if (collectionIds !== undefined) {
       await db.delete(productCollections).where(eq(productCollections.productId, product.id));
       for (const collectionId of collectionIds) await db.insert(productCollections).values({ productId: product.id, collectionId }).onConflictDoNothing();
     }
+    if (images !== undefined) {
+      const currentImages = await db.select().from(productImages).where(eq(productImages.productId, productId));
+      const retainedPublicIds = new Set(images.map((image) => image.publicId).filter((value): value is string => Boolean(value)));
+      await db.delete(productImages).where(eq(productImages.productId, productId));
+      await db.insert(productImages).values(images.map((image) => {
+        const { id, ...imageValues } = image;
+        void id;
+        return { ...imageValues, productId };
+      }));
+      const removedImages = currentImages.filter((image) => image.publicId && !retainedPublicIds.has(image.publicId));
+      for (const image of removedImages) {
+        cloudinary.config({ cloud_name: process.env.CLOUDINARY_CLOUD_NAME, api_key: process.env.CLOUDINARY_API_KEY, api_secret: process.env.CLOUDINARY_API_SECRET, secure: true });
+        const result = await cloudinary.uploader.destroy(image.publicId!);
+        if (result.result !== "ok" && result.result !== "not found") throw new Error(`Cloudinary could not remove image ${image.publicId}`);
+      }
+    }
+    if (variants !== undefined) {
+      if (variants.length === 0) {
+        await db.delete(productVariants).where(eq(productVariants.productId, productId));
+        const defaultSku = product.sku ?? existingProduct.sku ?? `HAN-${product.slug.slice(0, 24).toUpperCase()}-${randomUUID().slice(0, 8).toUpperCase()}`;
+        await db.insert(productVariants).values({
+          productId,
+          sku: defaultSku,
+          priceOverride: null,
+          stock: stockQuantity ?? 0,
+          isDefault: true,
+        });
+      } else {
+        for (const variant of variants) {
+          const { id, priceOverride, ...variantValues } = variant;
+          const values = {
+            ...variantValues,
+            priceOverride: priceOverride == null ? null : priceOverride.toFixed(2),
+            isDefault: false,
+            updatedAt: new Date(),
+          };
+          if (id) {
+            await db.update(productVariants).set(values).where(and(eq(productVariants.id, id), eq(productVariants.productId, productId)));
+          } else {
+            await db.insert(productVariants).values({ ...values, productId });
+          }
+        }
+        const retainedIds = new Set(variants.flatMap((variant) => variant.id ? [variant.id] : []));
+        for (const variant of currentVariants) {
+          if (!retainedIds.has(variant.id)) await db.delete(productVariants).where(eq(productVariants.id, variant.id));
+        }
+      }
+    }
+    if (specs !== undefined) {
+      await db.delete(productAttributes).where(eq(productAttributes.productId, productId));
+      if (specs.length) await db.insert(productAttributes).values(specs.map((spec) => ({ ...spec, productId })));
+    }
+    for (const path of catalogPaths) await revalidateStorefront([path]);
     response.json({ success: true, data: product, message: "Product updated" });
   } catch (error) {
     next(error);
@@ -594,9 +970,11 @@ app.delete("/api/v1/admin/products/:id", requireAuth, requireRole("admin", "supe
     const [used] = await db.select({ count: drizzleSql<number>`count(*)::int` }).from(orderItems).where(eq(orderItems.productId, productId));
     if (used.count > 0) {
       await db.update(products).set({ status: "archived", updatedAt: new Date() }).where(eq(products.id, productId));
+      await revalidateStorefront(catalogPaths);
       return response.json({ success: true, message: "Product archived because it appears in past orders" });
     }
     await db.delete(products).where(eq(products.id, productId));
+    await revalidateStorefront(catalogPaths);
     response.json({ success: true, message: "Product deleted" });
   } catch (error) {
     next(error);
@@ -980,6 +1358,23 @@ app.get("/api/v1/wishlist", requireAuth, async (request: AuthenticatedRequest, r
   }
 });
 
+app.get("/api/v1/account/wishlist", requireAuth, async (request: AuthenticatedRequest, response, next) => {
+  if (!db) return next(new Error("DATABASE_URL is not configured"));
+  try {
+    const rows = await db.select({ wishlistId: wishlists.id, product: products })
+      .from(wishlists)
+      .innerJoin(products, eq(wishlists.productId, products.id))
+      .where(eq(wishlists.userId, request.authSession!.user.id));
+    const productData = await toStorefrontProducts(rows.map((row) => row.product));
+    response.json({
+      success: true,
+      data: rows.map((row, index) => ({ wishlistId: row.wishlistId, ...productData[index] })),
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.post("/api/v1/wishlist", requireAuth, async (request: AuthenticatedRequest, response, next) => {
   if (!db) return next(new Error("DATABASE_URL is not configured"));
   const productId = z.string().uuid().safeParse(request.body?.productId);
@@ -1310,6 +1705,7 @@ app.post("/api/v1/admin/products/:id/variants", requireAuth, requireRole("admin"
   if (!parsed.success) return response.status(400).json({ success: false, message: "Invalid variant", errors: parsed.error.flatten() });
   try {
     const [variant] = await db.insert(productVariants).values({ ...parsed.data, productId: String(request.params.id), priceOverride: parsed.data.priceOverride?.toFixed(2) ?? null }).returning();
+    await revalidateStorefront(catalogPaths);
     response.status(201).json({ success: true, data: variant });
   } catch (error) { next(error); }
 });
@@ -1321,6 +1717,7 @@ app.post("/api/v1/admin/products/:id/images", requireAuth, requireRole("admin", 
   if (!parsed.success) return response.status(400).json({ success: false, message: "Invalid image", errors: parsed.error.flatten() });
   try {
     const [image] = await db.insert(productImages).values({ ...parsed.data, productId: String(request.params.id) }).returning();
+    await revalidateStorefront(catalogPaths);
     response.status(201).json({ success: true, data: image });
   } catch (error) { next(error); }
 });
@@ -1332,9 +1729,11 @@ app.delete("/api/v1/admin/products/:id/images/:imageId", requireAuth, requireRol
     if (!image) return response.status(404).json({ success: false, message: "Image not found" });
     if (image.publicId) {
       cloudinary.config({ cloud_name: process.env.CLOUDINARY_CLOUD_NAME, api_key: process.env.CLOUDINARY_API_KEY, api_secret: process.env.CLOUDINARY_API_SECRET });
-      await cloudinary.uploader.destroy(image.publicId).catch(() => undefined);
+      const result = await cloudinary.uploader.destroy(image.publicId);
+      if (result.result !== "ok" && result.result !== "not found") throw new Error(`Cloudinary could not remove image ${image.publicId}`);
     }
     await db.delete(productImages).where(eq(productImages.id, image.id));
+    await revalidateStorefront(catalogPaths);
     response.json({ success: true, message: "Image deleted" });
   } catch (error) { next(error); }
 });
@@ -1346,6 +1745,7 @@ app.post("/api/v1/admin/products/:id/specs", requireAuth, requireRole("admin", "
   if (!parsed.success) return response.status(400).json({ success: false, message: "Invalid specification", errors: parsed.error.flatten() });
   try {
     const [attribute] = await db.insert(productAttributes).values({ ...parsed.data, productId: String(request.params.id) }).returning();
+    await revalidateStorefront(catalogPaths);
     response.status(201).json({ success: true, data: attribute });
   } catch (error) { next(error); }
 });
@@ -1357,6 +1757,7 @@ app.patch("/api/v1/admin/inventory/:variantId", requireAuth, requireRole("admin"
   try {
     const [variant] = await db.update(productVariants).set({ stock: stock.data, updatedAt: new Date() }).where(eq(productVariants.id, String(request.params.variantId))).returning();
     if (!variant) return response.status(404).json({ success: false, message: "Variant not found" });
+    await revalidateStorefront(catalogPaths);
     response.json({ success: true, data: variant });
   } catch (error) { next(error); }
 });
@@ -1395,20 +1796,16 @@ app.post("/api/v1/admin/upload/signature", requireAuth, requireRole("admin", "su
   response.json({ success: true, data: { timestamp, folder, signature, cloudName, apiKey } });
 });
 
-app.post("/api/v1/admin/revalidate", requireAuth, requireRole("admin", "superadmin"), async (request, response) => {
-  const secret = process.env.REVALIDATE_SECRET;
-  if (!secret || request.body?.secret !== secret) return response.status(401).json({ success: false, message: "Invalid revalidation secret" });
-  const clientUrl = process.env.CLIENT_URL ?? "http://localhost:3000";
-  const paths = Array.isArray(request.body?.paths) ? request.body.paths as string[] : [];
-  const results = await Promise.all(paths.map(async (path) => {
-    try {
-      const res = await fetch(`${clientUrl}/api/revalidate?secret=${encodeURIComponent(secret)}&path=${encodeURIComponent(path)}`);
-      return { path, ok: res.ok };
-    } catch {
-      return { path, ok: false };
-    }
-  }));
-  response.json({ success: true, data: results });
+app.post("/api/v1/admin/revalidate", requireAuth, requireRole("admin", "superadmin"), async (request, response, next) => {
+  const paths = Array.isArray(request.body?.paths) && request.body.paths.every((path: unknown) => typeof path === "string")
+    ? request.body.paths as string[]
+    : catalogPaths;
+  try {
+    await revalidateStorefront(paths);
+    response.json({ success: true, data: paths.map((path) => ({ path, ok: true })) });
+  } catch (error) {
+    next(error);
+  }
 });
 
 app.use((_request, response) => {
