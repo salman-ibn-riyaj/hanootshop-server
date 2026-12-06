@@ -1,4 +1,4 @@
-import type { PaymentProvider } from "./paymentProvider";
+import type { PaymentProvider } from "./paymentProvider.js";
 
 export const mockProvider: PaymentProvider = {
   async initiate(order) { return { redirectUrl: `/payments/mock/${order.orderNo}`, status: "pending" }; },

@@ -1,7 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { hashPassword } from "better-auth/crypto";
-import { env } from "../config/env";
-import { db as nullableDb } from "./client";
+import { env } from "../config/env.js";
+import { db as nullableDb } from "./client.js";
 import {
   accounts,
   banners,
@@ -16,7 +16,7 @@ import {
   products,
   siteSettings,
   users,
-} from "./schema";
+} from "./schema/index.js";
 
 const categorySeeds = [
   ["Electronics", "electronics"],

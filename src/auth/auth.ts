@@ -2,10 +2,10 @@ import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { admin } from "better-auth/plugins";
 import { Resend } from "resend";
-import { env } from "../config/env";
-import { db } from "../db/client";
-import { accounts, sessions, users, verifications } from "../db/schema";
-import { accessControl, roles } from "./permissions";
+import { env } from "../config/env.js";
+import { db } from "../db/client.js";
+import { accounts, sessions, users, verifications } from "../db/schema/index.js";
+import { accessControl, roles } from "./permissions.js";
 
 if (!db) {
   throw new Error("DATABASE_URL is required to initialize authentication");

@@ -6,19 +6,19 @@ import rateLimit from "express-rate-limit";
 import helmet from "helmet";
 import morgan from "morgan";
 import { sql } from "drizzle-orm";
-import { corsOptions } from "./config/cors";
-import { db } from "./db/client";
-import { errorHandler } from "./middlewares/errorHandler";
-import { auth } from "./auth/auth";
+import { corsOptions } from "./config/cors.js";
+import { db } from "./db/client.js";
+import { errorHandler } from "./middlewares/errorHandler.js";
+import { auth } from "./auth/auth.js";
 import { toNodeHandler } from "better-auth/node";
-import { requireAuth, type AuthenticatedRequest } from "./middlewares/requireAuth";
-import { requireRole } from "./middlewares/requireRole";
+import { requireAuth, type AuthenticatedRequest } from "./middlewares/requireAuth.js";
+import { requireRole } from "./middlewares/requireRole.js";
 import { and, asc, desc, eq, gt, gte, ilike, inArray, lt, lte, or, sql as drizzleSql } from "drizzle-orm";
-import { addresses, auditLogs, banners, blogPosts, brands, cartItems, carts, categories, collections, contactMessages, coupons, newsletterSubscribers, orderInternalNotes, orderItems, orderStatusHistory, orders, payments, productAttributes, productCollections, productImages, productVariants, products, reviewReports, reviews, siteSettings, users, wishlists } from "./db/schema";
-import { sendOrderConfirmation } from "./services/email/emailService";
+import { addresses, auditLogs, banners, blogPosts, brands, cartItems, carts, categories, collections, contactMessages, coupons, newsletterSubscribers, orderInternalNotes, orderItems, orderStatusHistory, orders, payments, productAttributes, productCollections, productImages, productVariants, products, reviewReports, reviews, siteSettings, users, wishlists } from "./db/schema/index.js";
+import { sendOrderConfirmation } from "./services/email/emailService.js";
 import { v2 as cloudinary } from "cloudinary";
 import { z } from "zod";
-import { env } from "./config/env";
+import { env } from "./config/env.js";
 
 export const app = express();
 

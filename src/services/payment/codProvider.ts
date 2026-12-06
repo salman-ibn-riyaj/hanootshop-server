@@ -1,4 +1,4 @@
-import type { PaymentProvider } from "./paymentProvider";
+import type { PaymentProvider } from "./paymentProvider.js";
 
 export const codProvider: PaymentProvider = {
   async initiate() { return { status: "pending" }; },

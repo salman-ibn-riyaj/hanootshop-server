@@ -1,5 +1,5 @@
 import { Resend } from "resend";
-import { env } from "../../config/env";
+import { env } from "../../config/env.js";
 
 export async function sendOrderConfirmation(to: string, orderNo: string, total: number) {
   if (!env.RESEND_API_KEY || !env.EMAIL_FROM) return;

@@ -1,4 +1,4 @@
-import type { PaymentProvider } from "./paymentProvider";
+import type { PaymentProvider } from "./paymentProvider.js";
 
 export const sslcommerzProvider: PaymentProvider = {
   async initiate() {

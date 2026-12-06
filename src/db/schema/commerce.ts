@@ -1,6 +1,6 @@
 import { boolean, integer, jsonb, numeric, pgTable, text, timestamp, uuid, index } from "drizzle-orm/pg-core";
-import { users } from "./auth";
-import { productVariants, products } from "./catalog";
+import { users } from "./auth.js";
+import { productVariants, products } from "./catalog.js";
 
 const timestamps = {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),

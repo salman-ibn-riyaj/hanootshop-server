@@ -1,6 +1,6 @@
 import type { NextFunction, Request, Response } from "express";
 import { fromNodeHeaders } from "better-auth/node";
-import { auth } from "../auth/auth";
+import { auth } from "../auth/auth.js";
 
 export interface AuthenticatedRequest extends Request {
   authSession?: Awaited<ReturnType<typeof auth.api.getSession>>;
