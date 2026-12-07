@@ -14,7 +14,7 @@ if (!db) {
 const resend = env.RESEND_API_KEY ? new Resend(env.RESEND_API_KEY) : null;
 
 export const auth = betterAuth({
-  baseURL: env.BETTER_AUTH_URL,
+  baseURL: env.BETTER_AUTH_URL ?? env.CLIENT_URL,
   secret: env.BETTER_AUTH_SECRET,
   database: drizzleAdapter(db, {
     provider: "pg",
@@ -28,6 +28,14 @@ export const auth = betterAuth({
   trustedOrigins: env.CLIENT_URL.split(",").map((value) => value.trim()).filter(Boolean),
   advanced: {
     useSecureCookies: env.NODE_ENV === "production",
+    crossSubDomainCookies: {
+      enabled: false,
+    },
+    defaultCookieAttributes: {
+      secure: env.NODE_ENV === "production",
+      httpOnly: true,
+      sameSite: "lax",
+    },
     database: {
       generateId: "uuid",
     },
